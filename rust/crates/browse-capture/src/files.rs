@@ -300,6 +300,16 @@ pub(crate) fn output_path(roots: &[PathBuf], raw: &str, operation: &str) -> anyh
     Ok(resolved)
 }
 
+/// Allocates a generated file path inside the first file root (or its private files folder when shared).
+pub(crate) fn generated_output_path(roots: &[PathBuf], prefix: &str, extension: &str, operation: &str) -> anyhow::Result<PathBuf> {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let name = format!("{prefix}-{millis}-{}.{extension}", random_suffix());
+    output_path(roots, &name, operation)
+}
+
 /// Pins a folder this call created to 0700 through its descriptor, never through its path.
 fn pin_private_directory(directory: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]

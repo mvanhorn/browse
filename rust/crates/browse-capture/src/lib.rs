@@ -16,6 +16,7 @@ mod labels;
 pub mod mkv;
 mod network;
 mod page;
+mod pdf;
 pub mod pixeldiff;
 pub mod redaction;
 mod recording;
@@ -31,6 +32,7 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(screenshot::ScreenshotTool),
         Arc::new(screenshot::ScreenshotDiffTool),
+        Arc::new(pdf::PdfTool),
         Arc::new(network::NetworkTool),
         Arc::new(console::ConsoleTool),
         Arc::new(recording::RecordingTool),

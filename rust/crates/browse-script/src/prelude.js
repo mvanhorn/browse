@@ -591,7 +591,9 @@
       this._closed = true
     }
     async pause() { warn("page.pause() does nothing in execute; use handoff() to let the user act") }
-    pdf() { unsupported("page.pdf()", "take page.screenshot({ fullPage: true }) instead") }
+    async pdf(options = {}) {
+      return tool("pdf", this._args({ path: options.path, landscape: options.landscape, printBackground: options.printBackground, preferCSSPageSize: options.preferCSSPageSize, scale: options.scale, format: options.format, width: options.width, height: options.height, margin: options.margin, pageRanges: options.pageRanges }))
+    }
     route() { unsupported("page.route()", "requests can't be intercepted; use network.start() to observe them") }
     unroute() { return Promise.resolve() }
     setExtraHTTPHeaders() { unsupported("page.setExtraHTTPHeaders()", "headers can't be changed") }

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use browse_core::{
     Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragOutcome, DriverError,
     DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
-    NavigationError, NavigationErrorKind, NavigationId, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
+    NavigationError, NavigationErrorKind, NavigationId, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver,
     RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId, Viewport, World,
 };
 use serde_json::{Value, json};
@@ -1266,6 +1266,69 @@ impl TabDriver for BiDiTabDriver {
         let note = (shot.format != ImageFormat::Png)
             .then(|| format!("resampled and returned as PNG (asked for {})", shot.format.name()));
         Ok(Image { bytes, format: ImageFormat::Png, note })
+    }
+
+    async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>> {
+        const CM_PER_INCH: f64 = 2.54;
+        if let Some(reason) = self.shared.closed() {
+            return Err(DriverError::Closed(reason));
+        }
+        let mut params = json!({
+            "context": self.shared.top.as_str(),
+            "orientation": if options.landscape { "landscape" } else { "portrait" },
+            "background": options.print_background,
+            "shrinkToFit": !options.prefer_css_page_size,
+        });
+        if let Some(scale) = options.scale {
+            params["scale"] = json!(scale);
+        }
+        if options.paper_width.is_some() || options.paper_height.is_some() {
+            let mut page = serde_json::Map::new();
+            if let Some(width) = options.paper_width {
+                page.insert("width".into(), json!(width * CM_PER_INCH));
+            }
+            if let Some(height) = options.paper_height {
+                page.insert("height".into(), json!(height * CM_PER_INCH));
+            }
+            params["page"] = Value::Object(page);
+        }
+        if !options.margin.is_empty() {
+            let mut margin = serde_json::Map::new();
+            if let Some(top) = options.margin.top {
+                margin.insert("top".into(), json!(top * CM_PER_INCH));
+            }
+            if let Some(right) = options.margin.right {
+                margin.insert("right".into(), json!(right * CM_PER_INCH));
+            }
+            if let Some(bottom) = options.margin.bottom {
+                margin.insert("bottom".into(), json!(bottom * CM_PER_INCH));
+            }
+            if let Some(left) = options.margin.left {
+                margin.insert("left".into(), json!(left * CM_PER_INCH));
+            }
+            params["margin"] = Value::Object(margin);
+        }
+        if let Some(ranges) = options.page_ranges {
+            let list: Vec<&str> = ranges.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if !list.is_empty() {
+                params["pageRanges"] = json!(list);
+            }
+        }
+        let result = match self.shared.transport.send("browsingContext.print", params).await {
+            Ok(result) => result,
+            Err(error) if matches!(error.code(), Some("unsupported operation" | "unknown command")) => {
+                return Err(DriverError::Unsupported("pdf"));
+            }
+            Err(error) => return Err(self.shared.frame_error(error, &self.shared.top)),
+        };
+        let data = result
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DriverError::Protocol("the browser returned no PDF data".into()))?;
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| DriverError::Protocol(format!("invalid PDF data: {error}")))
     }
 
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {

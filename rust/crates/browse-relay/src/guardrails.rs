@@ -30,6 +30,7 @@ const READ_ONLY_ALLOWED: &[&str] = &[
     "Page.getNavigationHistory",
     "Page.getResourceTree",
     "Page.captureScreenshot",
+    "Page.printToPDF",
     "Page.addScriptToEvaluateOnNewDocument",
     "Page.createIsolatedWorld",
     "Page.setLifecycleEventsEnabled",
@@ -313,5 +314,12 @@ mod tests {
         let refused = guard_with("Page.bringToFront", &json!({}), false, false, &urls).expect("Page.bringToFront is refused without the switch");
         assert!(refused.contains("OPENCODE_BROWSER_ALLOW_FOREGROUND=1"), "{refused}");
         assert!(guard_with("Page.bringToFront", &json!({}), false, true, &urls).is_none());
+    }
+
+    #[test]
+    fn print_to_pdf_is_allowed_on_read_only_tabs() {
+        let urls = || vec!["https://app.example.com/x".to_string()];
+        assert!(guard("Page.printToPDF", &json!({ "transferMode": "ReturnAsBase64" }), true, &urls).is_none());
+        assert!(guard("Page.printToPDF", &json!({}), false, &urls).is_none());
     }
 }

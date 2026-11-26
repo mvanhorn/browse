@@ -339,3 +339,59 @@ async fn watchdog_ignores_transient_about_blank_during_non_blank_navigation() {
     assert!(matches!(next(&mut events).await, PageEvent::Committed { url, .. } if url == "http://c/gate"));
     assert_eq!(tab.frames().await.unwrap()[0].url, "http://c/gate");
 }
+
+#[tokio::test]
+async fn print_pdf_converts_inches_to_centimeters_and_decodes_base64() {
+    use base64::Engine;
+    let expected = b"%PDF-1.4\n%%EOF\n";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(expected);
+    let fake = Fake::new(move |method, _| match method {
+        "browsingContext.print" => Some(Ok(json!({ "data": encoded }))),
+        _ => Some(Ok(json!({}))),
+    });
+    let tab = attach(&fake).await;
+    let options = browse_core::PdfOptions {
+        landscape: true,
+        print_background: false,
+        scale: Some(1.25),
+        paper_width: Some(8.5),
+        paper_height: Some(11.0),
+        margin: browse_core::PdfMargin {
+            top: Some(0.5),
+            right: Some(1.0),
+            bottom: Some(0.25),
+            left: None,
+        },
+        page_ranges: Some("1-3, 5".into()),
+        prefer_css_page_size: true,
+    };
+    let bytes = tab.print_pdf(options).await.unwrap();
+    assert_eq!(bytes, expected);
+
+    let calls = fake.sent("browsingContext.print");
+    assert_eq!(calls.len(), 1);
+    let params = &calls[0];
+    assert_eq!(params["context"], "top");
+    assert_eq!(params["orientation"], "landscape");
+    assert_eq!(params["background"], false);
+    assert_eq!(params["shrinkToFit"], false);
+    assert_eq!(params["scale"], 1.25);
+    assert!((params["page"]["width"].as_f64().unwrap() - 8.5 * 2.54).abs() < 1e-9);
+    assert!((params["page"]["height"].as_f64().unwrap() - 11.0 * 2.54).abs() < 1e-9);
+    assert!((params["margin"]["top"].as_f64().unwrap() - 0.5 * 2.54).abs() < 1e-9);
+    assert!((params["margin"]["right"].as_f64().unwrap() - 2.54).abs() < 1e-9);
+    assert!((params["margin"]["bottom"].as_f64().unwrap() - 0.25 * 2.54).abs() < 1e-9);
+    assert!(params["margin"].get("left").is_none());
+    assert_eq!(params["pageRanges"], json!(["1-3", "5"]));
+
+    // Defaults omit optional page/margin/scale/pageRanges and shrink to fit.
+    let _ = tab.print_pdf(browse_core::PdfOptions::default()).await.unwrap();
+    let defaults = &fake.sent("browsingContext.print")[1];
+    assert_eq!(defaults["orientation"], "portrait");
+    assert_eq!(defaults["background"], true);
+    assert_eq!(defaults["shrinkToFit"], true);
+    assert!(defaults.get("page").is_none());
+    assert!(defaults.get("margin").is_none());
+    assert!(defaults.get("scale").is_none());
+    assert!(defaults.get("pageRanges").is_none());
+}

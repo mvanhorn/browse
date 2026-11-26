@@ -31,7 +31,7 @@ use browse_core::{
     Arg, BodyKind, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, Dialog, DialogKind, DocumentId, DragOutcome,
     DriverError, DriverResult, Emulation, Eval, Evaluated, FileChooser, FileChooserArm, Frame, FrameId, Image,
     ImageFormat, JsError, KeyEvent, LoadState, Modifiers, MouseButton, NavigationError, NavigationErrorKind,
-    NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId,
+    NavigationId, NetworkEvent, NetworkOptions, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId,
     Returns, Screencast,
     ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription, TabDriver, Viewport, World,
 };
@@ -1735,6 +1735,52 @@ impl TabDriver for CdpTabDriver {
         }
     }
 
+    async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>> {
+        let mut params = json!({
+            "transferMode": "ReturnAsBase64",
+            "landscape": options.landscape,
+            "printBackground": options.print_background,
+            "preferCSSPageSize": options.prefer_css_page_size,
+        });
+        if let Some(scale) = options.scale {
+            params["scale"] = json!(scale);
+        }
+        if let Some(width) = options.paper_width {
+            params["paperWidth"] = json!(width);
+        }
+        if let Some(height) = options.paper_height {
+            params["paperHeight"] = json!(height);
+        }
+        if let Some(top) = options.margin.top {
+            params["marginTop"] = json!(top);
+        }
+        if let Some(bottom) = options.margin.bottom {
+            params["marginBottom"] = json!(bottom);
+        }
+        if let Some(left) = options.margin.left {
+            params["marginLeft"] = json!(left);
+        }
+        if let Some(right) = options.margin.right {
+            params["marginRight"] = json!(right);
+        }
+        if let Some(ranges) = options.page_ranges.filter(|r| !r.is_empty()) {
+            params["pageRanges"] = json!(ranges);
+        }
+        let result = self
+            .shared
+            .cdp
+            .send("Page.printToPDF", params, None)
+            .await
+            .map_err(map_cdp_error)?;
+        let data = result
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DriverError::Protocol("Chrome returned no PDF data".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| DriverError::Protocol(format!("invalid PDF data: {error}")))
+    }
+
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {
         match change {
             Emulation::Viewport(None) => {
@@ -2024,5 +2070,52 @@ mod tests {
         // An OOPIF frame id reported on the root session belongs to another session's DOM: ignore it.
         assert_eq!(file_chooser_frame(&st, "child", &None), None);
         assert_eq!(file_chooser_frame(&st, "", &Some("gone".into())), None);
+    }
+
+    struct MockPdfCdp {
+        reply: Value,
+        sent: Mutex<Vec<(String, Value)>>,
+        events: broadcast::Sender<CdpEvent>,
+    }
+
+    #[async_trait]
+    impl Cdp for MockPdfCdp {
+        async fn send(&self, method: &str, params: Value, _session_id: Option<&str>) -> Result<Value, CdpError> {
+            self.sent.lock().unwrap().push((method.into(), params));
+            Ok(self.reply.clone())
+        }
+
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn print_pdf_decodes_base64_and_maps_missing_data_to_protocol_error() {
+        let pdf = b"%PDF-1.7\n%%EOF\n";
+        let cdp = Arc::new(MockPdfCdp {
+            reply: json!({ "data": base64::engine::general_purpose::STANDARD.encode(pdf) }),
+            sent: Mutex::default(),
+            events: broadcast::channel(8).0,
+        });
+        let driver = CdpTabDriver::new(cdp.clone());
+        let bytes = driver.print_pdf(PdfOptions::default()).await.unwrap();
+        assert_eq!(bytes, pdf);
+        {
+            let sent = cdp.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, "Page.printToPDF");
+            assert_eq!(sent[0].1["transferMode"], json!("ReturnAsBase64"));
+            assert_eq!(sent[0].1["printBackground"], json!(true));
+            assert_eq!(sent[0].1["landscape"], json!(false));
+        }
+
+        let empty = Arc::new(MockPdfCdp {
+            reply: json!({}),
+            sent: Mutex::default(),
+            events: broadcast::channel(8).0,
+        });
+        let empty_driver = CdpTabDriver::new(empty);
+        assert!(matches!(empty_driver.print_pdf(PdfOptions::default()).await, Err(DriverError::Protocol(_))));
     }
 }

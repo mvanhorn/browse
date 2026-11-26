@@ -71,8 +71,8 @@ impl Tool for Fake {
             "picture" => ToolOutput { content: vec![Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }], is_error: false, structured_content: None },
             // Without a tab, navigate opens tab 7.
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
-            // Echo the upload args so a test can see what setInputFiles hands the tool.
-            "upload" => ToolOutput::text(args.to_string()),
+            // Echo the upload and pdf args so tests can verify what page helpers hand each tool.
+            "upload" | "pdf" => ToolOutput::text(args.to_string()),
             "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
@@ -94,7 +94,7 @@ fn front_context() -> (ToolContext, Arc<Front>) {
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "pdf", "cut"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -299,4 +299,38 @@ async fn handoff_pauses_the_timeout() {
     let (text, output) = run_in(&context(), json!({ "code": "await browse.handoff({ ms: 600 }); return 'after'", "timeoutMs": 300 })).await;
     assert!(!output.is_error, "{text}");
     assert!(text.starts_with("after") && text.contains("1 handoff"), "{text}");
+}
+
+#[tokio::test]
+async fn page_pdf_forwards_options_to_pdf_tool() {
+    let code = r#"
+      return await page.pdf({
+        path: "out/report.pdf",
+        landscape: true,
+        printBackground: false,
+        preferCSSPageSize: true,
+        scale: 0.9,
+        format: "A4",
+        margin: { top: 0.5, bottom: 0.5 },
+        pageRanges: "1-3",
+      })
+    "#;
+    let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
+    assert!(!output.is_error, "{text}");
+    let body = text.strip_prefix("tab: 7\n\n").expect("tab header");
+    let sent: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        sent,
+        json!({
+            "tab": 7,
+            "path": "out/report.pdf",
+            "landscape": true,
+            "printBackground": false,
+            "preferCSSPageSize": true,
+            "scale": 0.9,
+            "format": "A4",
+            "margin": { "top": 0.5, "bottom": 0.5 },
+            "pageRanges": "1-3",
+        })
+    );
 }

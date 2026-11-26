@@ -587,6 +587,49 @@ pub struct Image {
     pub note: Option<String>,
 }
 
+/// Page margins for PDF export, in inches.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PdfMargin {
+    pub top: Option<f64>,
+    pub right: Option<f64>,
+    pub bottom: Option<f64>,
+    pub left: Option<f64>,
+}
+
+impl PdfMargin {
+    pub fn is_empty(&self) -> bool {
+        self.top.is_none() && self.right.is_none() && self.bottom.is_none() && self.left.is_none()
+    }
+}
+
+/// Protocol-agnostic options for exporting a tab to PDF. Paper dimensions and margins are in inches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfOptions {
+    pub landscape: bool,
+    pub print_background: bool,
+    pub scale: Option<f64>,
+    pub paper_width: Option<f64>,
+    pub paper_height: Option<f64>,
+    pub margin: PdfMargin,
+    pub page_ranges: Option<String>,
+    pub prefer_css_page_size: bool,
+}
+
+impl Default for PdfOptions {
+    fn default() -> Self {
+        Self {
+            landscape: false,
+            print_background: true,
+            scale: None,
+            paper_width: None,
+            paper_height: None,
+            margin: PdfMargin::default(),
+            page_ranges: None,
+            prefer_css_page_size: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ViewportOverride {
     pub width: u64,
@@ -854,6 +897,10 @@ pub trait TabDriver: Send + Sync {
 
     // --- Per-operation optional methods ---
 
+    async fn print_pdf(&self, _options: PdfOptions) -> DriverResult<Vec<u8>> {
+        Err(DriverError::Unsupported("pdf"))
+    }
+
     async fn emulate(&self, _change: Emulation) -> DriverResult<()> {
         Err(DriverError::Unsupported("emulation"))
     }
@@ -1039,6 +1086,10 @@ impl TabDriver for GuardedTabDriver {
 
     async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image> {
         self.inner.screenshot(shot).await
+    }
+
+    async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>> {
+        self.inner.print_pdf(options).await
     }
 
     async fn emulate(&self, change: Emulation) -> DriverResult<()> {
