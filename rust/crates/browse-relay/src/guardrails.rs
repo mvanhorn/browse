@@ -314,4 +314,14 @@ mod tests {
         assert!(refused.contains("OPENCODE_BROWSER_ALLOW_FOREGROUND=1"), "{refused}");
         assert!(guard_with("Page.bringToFront", &json!({}), false, true, &urls).is_none());
     }
+
+    #[test]
+    fn fetch_interception_is_blocked_on_read_only_tabs() {
+        let urls = || vec!["https://app.example.com/x".to_string()];
+        for method in ["Fetch.enable", "Fetch.disable", "Fetch.fulfillRequest", "Fetch.failRequest", "Fetch.continueRequest"] {
+            let refused = guard(method, &json!({}), true, &urls).unwrap_or_else(|| panic!("{method} must be blocked on read-only tabs"));
+            assert!(refused.contains("read-only"), "{method}: {refused}");
+            assert!(guard(method, &json!({}), false, &urls).is_none(), "{method} must be allowed on writable tabs");
+        }
+    }
 }

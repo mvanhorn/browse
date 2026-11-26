@@ -339,3 +339,134 @@ async fn watchdog_ignores_transient_about_blank_during_non_blank_navigation() {
     assert!(matches!(next(&mut events).await, PageEvent::Committed { url, .. } if url == "http://c/gate"));
     assert_eq!(tab.frames().await.unwrap()[0].url, "http://c/gate");
 }
+
+#[tokio::test]
+async fn network_mocks_intercept_fulfill_abort_continue_and_cleanup() {
+    use base64::Engine;
+    use browse_core::{NetworkAbortReason, NetworkMockAction, NetworkMockRule};
+
+    let fake = Fake::new(|method, _| match method {
+        "network.addIntercept" => Some(Ok(json!({ "intercept": "ic-1" }))),
+        _ => Some(Ok(json!({}))),
+    });
+    let tab = attach(&fake).await;
+
+    let fulfill_rule = tab
+        .add_network_mock(NetworkMockRule {
+            id: String::new(),
+            url_pattern: "*/api/users*".into(),
+            method: Some("GET".into()),
+            resource_types: vec!["Fetch".into()],
+            action: NetworkMockAction::Fulfill {
+                status: 201,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: b"{\"ok\":true}".to_vec(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(fulfill_rule.action_kind, "fulfill");
+    assert_eq!(fulfill_rule.status, Some(201));
+    assert_eq!(fulfill_rule.body_bytes, Some(11));
+
+    let added = fake.sent("network.addIntercept");
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0]["phases"], json!(["beforeRequestSent"]));
+    assert_eq!(added[0]["contexts"], json!(["top"]));
+
+    let abort_rule = tab
+        .add_network_mock(NetworkMockRule {
+            id: String::new(),
+            url_pattern: "analytics.example".into(),
+            method: None,
+            resource_types: vec![],
+            action: NetworkMockAction::Abort { reason: NetworkAbortReason::BlockedByClient },
+        })
+        .await
+        .unwrap();
+    assert_eq!(abort_rule.action_kind, "abort");
+    assert_eq!(abort_rule.abort_reason, Some(NetworkAbortReason::BlockedByClient));
+    // Second rule reuses the existing BiDi intercept.
+    assert_eq!(fake.sent("network.addIntercept").len(), 1);
+
+    // 1) Matching fulfill request
+    fake.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "top",
+            "isBlocked": true,
+            "intercepts": ["ic-1"],
+            "request": { "request": "r-fulfill", "url": "https://app.test/api/users?page=1", "method": "GET", "destination": "", "initiatorType": "fetch" },
+            "initiator": { "type": "script" }
+        }),
+    );
+    // 2) Matching abort request
+    fake.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "top",
+            "isBlocked": true,
+            "intercepts": ["ic-1"],
+            "request": { "request": "r-abort", "url": "https://analytics.example/track", "method": "POST", "destination": "", "initiatorType": "fetch" },
+            "initiator": { "type": "script" }
+        }),
+    );
+    // 3) Unmatched request -> must continueRequest
+    fake.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "top",
+            "isBlocked": true,
+            "intercepts": ["ic-1"],
+            "request": { "request": "r-pass", "url": "https://app.test/other", "method": "GET", "destination": "document" },
+            "initiator": { "type": "other" }
+        }),
+    );
+    // 4) Non-blocked event -> ignored
+    fake.emit(
+        "network.beforeRequestSent",
+        json!({
+            "context": "top",
+            "isBlocked": false,
+            "request": { "request": "r-unblocked", "url": "https://app.test/api/users", "method": "GET", "destination": "", "initiatorType": "fetch" },
+            "initiator": { "type": "script" }
+        }),
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let provided = fake.sent("network.provideResponse");
+    assert_eq!(provided.len(), 1, "{provided:?}");
+    assert_eq!(provided[0]["request"], "r-fulfill");
+    assert_eq!(provided[0]["statusCode"], 201);
+    assert_eq!(provided[0]["headers"], json!([{ "name": "Content-Type", "value": { "type": "string", "value": "application/json" } }]));
+    assert_eq!(
+        provided[0]["body"],
+        json!({ "type": "base64", "value": base64::engine::general_purpose::STANDARD.encode(b"{\"ok\":true}") })
+    );
+
+    let failed = fake.sent("network.failRequest");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["request"], "r-abort");
+
+    let continued = fake.sent("network.continueRequest");
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert_eq!(continued[0]["request"], "r-pass");
+
+    let mocks = tab.list_network_mocks().await.unwrap();
+    assert_eq!(mocks.len(), 2);
+    assert_eq!(mocks[0].hits, 1);
+    assert_eq!(mocks[1].hits, 1);
+
+    // Removing one rule leaves the intercept active.
+    assert_eq!(tab.remove_network_mock(Some(&fulfill_rule.id), None).await.unwrap(), 1);
+    assert!(fake.sent("network.removeIntercept").is_empty());
+
+    // Removing the last rule tears down the intercept and unsubscribes.
+    assert_eq!(tab.remove_network_mock(None, None).await.unwrap(), 1);
+    let removed_ic = fake.sent("network.removeIntercept");
+    assert_eq!(removed_ic.len(), 1);
+    assert_eq!(removed_ic[0]["intercept"], "ic-1");
+    assert_eq!(fake.sent("session.unsubscribe").len(), 1);
+    assert!(tab.list_network_mocks().await.unwrap().is_empty());
+}

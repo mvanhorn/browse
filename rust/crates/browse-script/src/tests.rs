@@ -71,8 +71,8 @@ impl Tool for Fake {
             "picture" => ToolOutput { content: vec![Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }], is_error: false, structured_content: None },
             // Without a tab, navigate opens tab 7.
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
-            // Echo the upload args so a test can see what setInputFiles hands the tool.
-            "upload" => ToolOutput::text(args.to_string()),
+            // Echo the upload and network args so tests can inspect what page helpers hand the tool.
+            "upload" | "network" => ToolOutput::text(args.to_string()),
             "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
@@ -94,7 +94,7 @@ fn front_context() -> (ToolContext, Arc<Front>) {
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "network", "cut"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -141,7 +141,7 @@ async fn tools_and_errors() {
     let syntax = err("return (").await;
     assert!(syntax.contains("SyntaxError"), "{syntax}");
     let missing = err("await page.route('**', () => {})").await;
-    assert!(missing.contains("not supported") && missing.contains("network.start"), "{missing}");
+    assert!(missing.contains("not supported") && missing.contains("declarative rule object"), "{missing}");
     let tabless = err("await page.click('a')").await;
     assert!(tabless.contains("page has no tab yet") && tabless.contains("page.goto"), "{tabless}");
     assert_eq!(ok("page.url()").await, "about:blank", "a page without a tab is blank");
@@ -299,4 +299,48 @@ async fn handoff_pauses_the_timeout() {
     let (text, output) = run_in(&context(), json!({ "code": "await browse.handoff({ ms: 600 }); return 'after'", "timeoutMs": 300 })).await;
     assert!(!output.is_error, "{text}");
     assert!(text.starts_with("after") && text.contains("1 handoff"), "{text}");
+}
+
+#[tokio::test]
+async fn page_route_and_unroute_call_network_mock_tools() {
+    let code = r##"
+      const fulfill = await page.route("*/api/users*", {
+        status: 201,
+        contentType: "application/json",
+        headers: { "X-Mock": "1" },
+        body: "{\"ok\":true}",
+        method: "GET",
+        resourceTypes: ["Fetch"],
+      })
+      const aborted = await page.route("analytics.example", { abort: "blockedbyclient" })
+      const unmockOne = await page.unroute("*/api/users*")
+      const unmockAll = await page.unroute()
+      return { fulfill, aborted, unmockOne, unmockAll }
+    "##;
+    let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
+    assert!(!output.is_error, "{text}");
+    let body = text.strip_prefix("tab: 7\n\n").expect(&text);
+    let parsed: Value = serde_json::from_str(body).expect(body);
+    assert_eq!(parsed["fulfill"]["action"], json!("mock"));
+    assert_eq!(parsed["fulfill"]["tab"], json!(7));
+    assert_eq!(parsed["fulfill"]["urlPattern"], json!("*/api/users*"));
+    assert_eq!(parsed["fulfill"]["status"], json!(201));
+    assert_eq!(parsed["fulfill"]["contentType"], json!("application/json"));
+    assert_eq!(parsed["fulfill"]["headers"], json!({ "X-Mock": "1" }));
+    assert_eq!(parsed["fulfill"]["body"], json!("{\"ok\":true}"));
+    assert_eq!(parsed["fulfill"]["method"], json!("GET"));
+    assert_eq!(parsed["fulfill"]["resourceTypes"], json!(["Fetch"]));
+
+    assert_eq!(parsed["aborted"]["action"], json!("mock"));
+    assert_eq!(parsed["aborted"]["urlPattern"], json!("analytics.example"));
+    assert_eq!(parsed["aborted"]["abort"], json!("blockedbyclient"));
+
+    assert_eq!(parsed["unmockOne"], json!({ "action": "unmock", "tab": 7, "urlPattern": "*/api/users*" }));
+    assert_eq!(parsed["unmockAll"], json!({ "action": "unmock", "tab": 7 }));
+
+    let callback_err = err("await page.route('*/api/*', (route) => route.abort())").await;
+    assert!(callback_err.contains("page.route(pattern, fn)") && callback_err.contains("declarative rule object"), "{callback_err}");
+
+    let bad_arg_err = err("await page.route('*/api/*')").await;
+    assert!(bad_arg_err.contains("declarative rule object"), "{bad_arg_err}");
 }

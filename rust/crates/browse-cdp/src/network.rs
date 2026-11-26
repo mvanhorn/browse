@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use browse_core::{
-    BodyKind, CloseReason, DriverResult, FrameId, NetworkEvent, NetworkOptions, NetworkRequest, RequestId,
-    ResponseHead, Subscription,
+    BodyKind, CloseReason, DriverResult, FrameId, NetworkAbortReason, NetworkEvent, NetworkMockAction, NetworkMockInfo,
+    NetworkMockRule, NetworkOptions, NetworkRequest, RequestId, ResponseHead, Subscription,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -49,6 +49,228 @@ impl Default for NetworkDomain {
             session_ready: watch::channel(0).0,
         }
     }
+}
+
+/// Maps a protocol-neutral abort reason to CDP's `Network.ErrorReason`.
+pub(crate) fn cdp_error_reason(reason: NetworkAbortReason) -> &'static str {
+    reason.as_reason_name()
+}
+
+struct StoredMock {
+    rule: NetworkMockRule,
+    hits: u64,
+}
+
+#[derive(Default)]
+struct MockInner {
+    rules: Vec<StoredMock>,
+    next_id: u64,
+    enabled: bool,
+    listener: Option<tokio::task::AbortHandle>,
+}
+
+/// Per-tab CDP `Fetch` interception state (top-level session).
+pub(crate) struct NetworkMockState {
+    inner: Arc<Mutex<MockInner>>,
+    transition: tokio::sync::Mutex<()>,
+}
+
+impl Default for NetworkMockState {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockInner::default())),
+            transition: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+impl NetworkMockState {
+    pub(crate) async fn add(
+        &self,
+        cdp: &Arc<dyn Cdp>,
+        mut rule: NetworkMockRule,
+    ) -> DriverResult<NetworkMockInfo> {
+        let _guard = self.transition.lock().await;
+        let needs_enable = {
+            let mut st = self.inner.lock().unwrap();
+            if rule.id.is_empty() {
+                st.next_id += 1;
+                rule.id = format!("mock-{}", st.next_id);
+            }
+            let already = st.enabled;
+            st.rules.push(StoredMock { rule: rule.clone(), hits: 0 });
+            !already
+        };
+
+        if needs_enable {
+            let mut raw = cdp.events();
+            let task_cdp = cdp.clone();
+            let task_inner = self.inner.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    match raw.recv().await {
+                        Ok(event) if event.method == "Fetch.requestPaused" => {
+                            handle_paused_request(&task_cdp, &task_inner, event);
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            {
+                let mut st = self.inner.lock().unwrap();
+                st.enabled = true;
+                st.listener = Some(task.abort_handle());
+            }
+            let enable = cdp
+                .send(
+                    "Fetch.enable",
+                    json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+                    None,
+                )
+                .await;
+            if let Err(error) = enable {
+                let mut st = self.inner.lock().unwrap();
+                st.rules.retain(|entry| entry.rule.id != rule.id);
+                st.enabled = false;
+                if let Some(handle) = st.listener.take() {
+                    handle.abort();
+                }
+                return Err(map_cdp_error(error));
+            }
+        }
+
+        Ok(rule.info(0))
+    }
+
+    pub(crate) async fn remove(
+        &self,
+        cdp: &Arc<dyn Cdp>,
+        id: Option<&str>,
+        url_pattern: Option<&str>,
+    ) -> DriverResult<usize> {
+        let _guard = self.transition.lock().await;
+        let (removed, should_disable) = {
+            let mut st = self.inner.lock().unwrap();
+            let before = st.rules.len();
+            match (id, url_pattern) {
+                (Some(target_id), _) => st.rules.retain(|entry| entry.rule.id != target_id),
+                (None, Some(pattern)) => st.rules.retain(|entry| entry.rule.url_pattern != pattern),
+                (None, None) => st.rules.clear(),
+            }
+            let removed = before - st.rules.len();
+            let should_disable = st.rules.is_empty() && st.enabled;
+            if should_disable {
+                st.enabled = false;
+                if let Some(handle) = st.listener.take() {
+                    handle.abort();
+                }
+            }
+            (removed, should_disable)
+        };
+
+        if should_disable {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                cdp.send("Fetch.disable", json!({}), None),
+            )
+            .await;
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn list(&self) -> Vec<NetworkMockInfo> {
+        self.inner
+            .lock()
+            .unwrap()
+            .rules
+            .iter()
+            .map(|entry| entry.rule.info(entry.hits))
+            .collect()
+    }
+
+    pub(crate) fn shutdown(&self, cdp: &Arc<dyn Cdp>) {
+        let was_enabled = {
+            let mut st = self.inner.lock().unwrap();
+            let was = std::mem::replace(&mut st.enabled, false);
+            if let Some(handle) = st.listener.take() {
+                handle.abort();
+            }
+            was
+        };
+        if was_enabled && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cdp = cdp.clone();
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    cdp.send("Fetch.disable", json!({}), None),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+fn handle_paused_request(cdp: &Arc<dyn Cdp>, inner: &Arc<Mutex<MockInner>>, event: CdpEvent) {
+    let params = &event.params;
+    let request_id = params.get("requestId").and_then(Value::as_str).unwrap_or_default();
+    if request_id.is_empty() {
+        return;
+    }
+    let url = params.pointer("/request/url").and_then(Value::as_str).unwrap_or_default();
+    let method = params.pointer("/request/method").and_then(Value::as_str).unwrap_or_default();
+    let resource_type = params.get("resourceType").and_then(Value::as_str).unwrap_or_default();
+
+    let matched = {
+        let mut st = inner.lock().unwrap();
+        st.rules
+            .iter_mut()
+            .find(|entry| entry.rule.matches(url, method, resource_type))
+            .map(|entry| {
+                entry.hits += 1;
+                entry.rule.action.clone()
+            })
+    };
+
+    let cdp = cdp.clone();
+    let request_id = request_id.to_string();
+    let session = event.session_id;
+    tokio::spawn(async move {
+        match matched {
+            Some(NetworkMockAction::Fulfill { status, headers, body }) => {
+                let response_headers: Vec<Value> = headers
+                    .into_iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect();
+                let mut payload = json!({
+                    "requestId": request_id,
+                    "responseCode": status,
+                    "responseHeaders": response_headers,
+                });
+                if !body.is_empty() {
+                    payload["body"] = json!(base64::engine::general_purpose::STANDARD.encode(body));
+                }
+                let _ = cdp.send("Fetch.fulfillRequest", payload, session.as_deref()).await;
+            }
+            Some(NetworkMockAction::Abort { reason }) => {
+                let _ = cdp
+                    .send(
+                        "Fetch.failRequest",
+                        json!({
+                            "requestId": request_id,
+                            "errorReason": cdp_error_reason(reason),
+                        }),
+                        session.as_deref(),
+                    )
+                    .await;
+            }
+            None => {
+                let _ = cdp
+                    .send("Fetch.continueRequest", json!({ "requestId": request_id }), session.as_deref())
+                    .await;
+            }
+        }
+    });
 }
 
 #[derive(Default)]

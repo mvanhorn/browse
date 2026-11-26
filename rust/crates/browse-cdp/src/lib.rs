@@ -31,14 +31,14 @@ use browse_core::{
     Arg, BodyKind, CallOptions, CaptureDriver, CloseReason, ConsoleEvent, Dialog, DialogKind, DocumentId, DragOutcome,
     DriverError, DriverResult, Emulation, Eval, Evaluated, FileChooser, FileChooserArm, Frame, FrameId, Image,
     ImageFormat, JsError, KeyEvent, LoadState, Modifiers, MouseButton, NavigationError, NavigationErrorKind,
-    NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, RequestId,
-    Returns, Screencast,
-    ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription, TabDriver, Viewport, World,
+    NavigationId, NetworkEvent, NetworkMockInfo, NetworkMockRule, NetworkOptions, PageEvent, PointerEvent, PointerStep,
+    Realm, Receiver, RemoteRef, RequestId, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot,
+    ScreenshotArea, Subscription, TabDriver, Viewport, World,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
-use crate::network::{NetworkBodyMap, NetworkDomain};
+use crate::network::{NetworkBodyMap, NetworkDomain, NetworkMockState};
 use crate::wire::map_cdp_error;
 
 const TILE_SIDE: f64 = 4_096.0;
@@ -151,6 +151,7 @@ struct Shared {
     world_lock: tokio::sync::Mutex<()>,
     network_domain: Arc<Mutex<NetworkDomain>>,
     network_bodies: Arc<Mutex<NetworkBodyMap>>,
+    network_mocks: NetworkMockState,
 }
 
 impl Shared {
@@ -161,6 +162,7 @@ impl Shared {
     }
 
     fn emit_closed(&self, reason: CloseReason) {
+        self.network_mocks.shutdown(&self.cdp);
         let should_emit = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
@@ -883,6 +885,7 @@ impl CdpTabDriver {
             world_lock: tokio::sync::Mutex::new(()),
             network_domain: Arc::new(Mutex::new(NetworkDomain::default())),
             network_bodies: Arc::new(Mutex::new(NetworkBodyMap::default())),
+            network_mocks: NetworkMockState::default(),
         });
         let pump_shared = shared.clone();
         let pump = tokio::spawn(async move {
@@ -1040,6 +1043,7 @@ impl CdpTabDriver {
 impl Drop for CdpTabDriver {
     fn drop(&mut self) {
         self.pump.abort();
+        self.shared.network_mocks.shutdown(&self.shared.cdp);
     }
 }
 
@@ -1881,6 +1885,21 @@ impl TabDriver for CdpTabDriver {
         })
         .await;
         Ok(())
+    }
+
+    async fn add_network_mock(&self, rule: NetworkMockRule) -> DriverResult<NetworkMockInfo> {
+        if self.shared.state.lock().unwrap().closed {
+            return Err(DriverError::Closed(CloseReason::Closed));
+        }
+        self.shared.network_mocks.add(&self.shared.cdp, rule).await
+    }
+
+    async fn remove_network_mock(&self, id: Option<&str>, url_pattern: Option<&str>) -> DriverResult<usize> {
+        self.shared.network_mocks.remove(&self.shared.cdp, id, url_pattern).await
+    }
+
+    async fn list_network_mocks(&self) -> DriverResult<Vec<NetworkMockInfo>> {
+        Ok(self.shared.network_mocks.list())
     }
 
     fn capture(&self) -> &dyn CaptureDriver {

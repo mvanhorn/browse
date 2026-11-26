@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use browse_core::{
     BodyKind, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent, DriverError, DriverResult, FrameId, NetworkEvent,
-    NetworkOptions, NetworkRequest, PageEvent, RequestId, ResponseHead, Screencast, Subscription,
+    NetworkMockAction, NetworkMockInfo, NetworkMockRule, NetworkOptions, NetworkRequest, PageEvent, RequestId,
+    ResponseHead, Screencast, Subscription,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -29,6 +30,271 @@ type Cleanup = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Se
 pub(crate) struct NetworkSubscriptions {
     captures: usize,
     subscription: Option<String>,
+}
+
+struct StoredMock {
+    rule: NetworkMockRule,
+    hits: u64,
+}
+
+#[derive(Default)]
+struct MockInner {
+    rules: Vec<StoredMock>,
+    next_id: u64,
+    intercept: Option<String>,
+    subscription: Option<String>,
+    listener: Option<tokio::task::AbortHandle>,
+}
+
+/// Per-tab WebDriver BiDi request interception state (`network.addIntercept` / `network.beforeRequestSent`).
+pub(crate) struct NetworkMockState {
+    inner: Arc<Mutex<MockInner>>,
+    transition: tokio::sync::Mutex<()>,
+}
+
+impl Default for NetworkMockState {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockInner::default())),
+            transition: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+pub(crate) async fn add_network_mock(shared: &Arc<Shared>, mut rule: NetworkMockRule) -> DriverResult<NetworkMockInfo> {
+    if let Some(reason) = shared.closed() {
+        return Err(DriverError::Closed(reason));
+    }
+    let _guard = shared.mocks.transition.lock().await;
+    let needs_intercept = {
+        let mut st = shared.mocks.inner.lock().unwrap();
+        if rule.id.is_empty() {
+            st.next_id += 1;
+            rule.id = format!("mock-{}", st.next_id);
+        }
+        let active = st.intercept.is_some();
+        st.rules.push(StoredMock { rule: rule.clone(), hits: 0 });
+        !active
+    };
+
+    if needs_intercept {
+        let mut raw = shared.transport.events();
+        let mut page = shared.page_events();
+        let sub_id = match subscribe(shared, &["network.beforeRequestSent"]).await {
+            Ok(sub_id) => sub_id,
+            Err(error) => {
+                shared.mocks.inner.lock().unwrap().rules.retain(|entry| entry.rule.id != rule.id);
+                return Err(error);
+            }
+        };
+        let task_shared = shared.clone();
+        let task_inner = shared.mocks.inner.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    event = raw.recv() => match event {
+                        Ok(event) if event.method == "network.beforeRequestSent" => {
+                            handle_paused_bidi_request(&task_shared, &task_inner, &event);
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = closed(&mut page) => break,
+                }
+            }
+        });
+        let added = shared
+            .transport
+            .send(
+                "network.addIntercept",
+                json!({
+                    "phases": ["beforeRequestSent"],
+                    "contexts": [shared.top.as_str()],
+                }),
+            )
+            .await;
+        match added {
+            Ok(result) => {
+                let intercept_id = result
+                    .get("intercept")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let mut st = shared.mocks.inner.lock().unwrap();
+                st.intercept = Some(intercept_id);
+                st.subscription = sub_id;
+                st.listener = Some(task.abort_handle());
+            }
+            Err(error) => {
+                task.abort();
+                shared.mocks.inner.lock().unwrap().rules.retain(|entry| entry.rule.id != rule.id);
+                if let Some(id) = sub_id {
+                    unsubscribe(shared, id).await;
+                }
+                return Err(shared.frame_error(error, &shared.top));
+            }
+        }
+    }
+
+    Ok(rule.info(0))
+}
+
+pub(crate) async fn remove_network_mock(
+    shared: &Arc<Shared>,
+    id: Option<&str>,
+    url_pattern: Option<&str>,
+) -> DriverResult<usize> {
+    let _guard = shared.mocks.transition.lock().await;
+    let (removed, cleanup) = {
+        let mut st = shared.mocks.inner.lock().unwrap();
+        let before = st.rules.len();
+        match (id, url_pattern) {
+            (Some(target_id), _) => st.rules.retain(|entry| entry.rule.id != target_id),
+            (None, Some(pattern)) => st.rules.retain(|entry| entry.rule.url_pattern != pattern),
+            (None, None) => st.rules.clear(),
+        }
+        let removed = before - st.rules.len();
+        let cleanup = if st.rules.is_empty() && st.intercept.is_some() {
+            if let Some(handle) = st.listener.take() {
+                handle.abort();
+            }
+            Some((st.intercept.take(), st.subscription.take()))
+        } else {
+            None
+        };
+        (removed, cleanup)
+    };
+
+    if let Some((intercept, subscription)) = cleanup {
+        if let Some(intercept) = intercept.filter(|ic| !ic.is_empty()) {
+            let _ = tokio::time::timeout(
+                CLEANUP_TIMEOUT,
+                shared
+                    .transport
+                    .send("network.removeIntercept", json!({ "intercept": intercept })),
+            )
+            .await;
+        }
+        if let Some(sub_id) = subscription {
+            unsubscribe(shared, sub_id).await;
+        }
+    }
+
+    Ok(removed)
+}
+
+pub(crate) fn list_network_mocks(shared: &Shared) -> Vec<NetworkMockInfo> {
+    shared
+        .mocks
+        .inner
+        .lock()
+        .unwrap()
+        .rules
+        .iter()
+        .map(|entry| entry.rule.info(entry.hits))
+        .collect()
+}
+
+pub(crate) fn cleanup_mocks_sync(shared: &Arc<Shared>) {
+    let (intercept, subscription) = {
+        let mut st = shared.mocks.inner.lock().unwrap();
+        if let Some(handle) = st.listener.take() {
+            handle.abort();
+        }
+        (st.intercept.take(), st.subscription.take())
+    };
+    if (intercept.is_some() || subscription.is_some())
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let shared = shared.clone();
+        handle.spawn(async move {
+            if let Some(intercept) = intercept.filter(|ic| !ic.is_empty()) {
+                let _ = tokio::time::timeout(
+                    CLEANUP_TIMEOUT,
+                    shared
+                        .transport
+                        .send("network.removeIntercept", json!({ "intercept": intercept })),
+                )
+                .await;
+            }
+            if let Some(sub_id) = subscription {
+                unsubscribe(&shared, sub_id).await;
+            }
+        });
+    }
+}
+
+fn handle_paused_bidi_request(shared: &Arc<Shared>, inner: &Arc<Mutex<MockInner>>, event: &BiDiEvent) {
+    let params = &event.params;
+    if params.get("isBlocked").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let context = str_of(params, "context");
+    if context.is_empty() || !shared.belongs(context) {
+        return;
+    }
+    let request = &params["request"];
+    let request_id = str_of(request, "request");
+    if request_id.is_empty() {
+        return;
+    }
+    let url = str_of(request, "url");
+    let method = str_of(request, "method");
+    let kind = resource_type(request, &params["initiator"]);
+
+    let matched = {
+        let mut st = inner.lock().unwrap();
+        if let Some(intercepts) = params.get("intercepts").and_then(Value::as_array)
+            && !intercepts.is_empty()
+            && let Some(ours) = st.intercept.as_deref().filter(|ic| !ic.is_empty())
+            && !intercepts.iter().any(|item| item.as_str() == Some(ours))
+        {
+            return;
+        }
+        st.rules
+            .iter_mut()
+            .find(|entry| entry.rule.matches(url, method, kind))
+            .map(|entry| {
+                entry.hits += 1;
+                entry.rule.action.clone()
+            })
+    };
+
+    let transport = shared.transport.clone();
+    let request_id = request_id.to_string();
+    tokio::spawn(async move {
+        match matched {
+            Some(NetworkMockAction::Fulfill { status, headers, body }) => {
+                let bidi_headers: Vec<Value> = headers
+                    .into_iter()
+                    .map(|(name, value)| {
+                        json!({
+                            "name": name,
+                            "value": { "type": "string", "value": value },
+                        })
+                    })
+                    .collect();
+                let mut payload = json!({
+                    "request": request_id,
+                    "statusCode": status,
+                    "headers": bidi_headers,
+                });
+                if !body.is_empty() {
+                    payload["body"] = json!({
+                        "type": "base64",
+                        "value": base64::engine::general_purpose::STANDARD.encode(body),
+                    });
+                }
+                let _ = transport.send("network.provideResponse", payload).await;
+            }
+            Some(NetworkMockAction::Abort { .. }) => {
+                let _ = transport.send("network.failRequest", json!({ "request": request_id })).await;
+            }
+            None => {
+                let _ = transport.send("network.continueRequest", json!({ "request": request_id })).await;
+            }
+        }
+    });
 }
 
 async fn unsubscribe(shared: &Shared, id: String) {

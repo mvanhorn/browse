@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::testing::{FakeCdp, call, context, settle};
+use crate::testing::{FakeCdp, call, context, read_only_context, settle};
 
 fn tool(name: &str) -> std::sync::Arc<dyn browse_core::Tool> {
     crate::tools().into_iter().find(|tool| tool.spec().name == name).unwrap()
@@ -233,4 +233,189 @@ async fn every_capture_needs_a_tab() {
         assert!(error, "{name}");
         assert!(text.as_str().is_some_and(|t| t.contains("Pass `tab`")), "{name}: {text}");
     }
+}
+
+#[tokio::test]
+async fn network_mock_fulfills_aborts_continues_tracks_hits_and_cleans_up() {
+    use base64::Engine;
+
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    let network = tool("network");
+
+    // Add a fulfill rule with contentType shortcut + custom header
+    let (error, fulfill_rule) = call(
+        &ctx,
+        network.as_ref(),
+        json!({
+            "action": "mock",
+            "urlPattern": "*/api/users*",
+            "method": "get",
+            "resourceTypes": ["Fetch"],
+            "status": 201,
+            "contentType": "application/json",
+            "headers": { "X-Mock": "yes" },
+            "body": "{\"users\":[]}"
+        }),
+    )
+    .await;
+    assert!(!error, "{fulfill_rule}");
+    let fulfill_id = fulfill_rule["id"].as_str().unwrap().to_string();
+    assert_eq!(fulfill_rule["method"], json!("GET"));
+    assert_eq!(fulfill_rule["actionKind"], json!("fulfill"));
+    assert_eq!(fulfill_rule["status"], json!(201));
+    assert_eq!(fulfill_rule["bodyBytes"], json!(12));
+    assert_eq!(cdp.calls("Fetch.enable").len(), 1);
+
+    // Add an abort rule
+    let (error, abort_rule) = call(
+        &ctx,
+        network.as_ref(),
+        json!({
+            "action": "mock",
+            "urlPattern": "analytics.example",
+            "abort": "timedout"
+        }),
+    )
+    .await;
+    assert!(!error, "{abort_rule}");
+    assert_eq!(abort_rule["actionKind"], json!("abort"));
+    assert_eq!(abort_rule["abortReason"], json!("timedout"));
+    // Still only one Fetch.enable
+    assert_eq!(cdp.calls("Fetch.enable").len(), 1);
+
+    // Emit matching fulfill request
+    cdp.emit(
+        "Fetch.requestPaused",
+        json!({
+            "requestId": "p-fulfill",
+            "resourceType": "Fetch",
+            "request": { "url": "https://app.test/api/users?page=1", "method": "GET" }
+        }),
+        None,
+    );
+    // Emit matching abort request
+    cdp.emit(
+        "Fetch.requestPaused",
+        json!({
+            "requestId": "p-abort",
+            "resourceType": "Script",
+            "request": { "url": "https://analytics.example/beacon.js", "method": "GET" }
+        }),
+        None,
+    );
+    // Emit unmatched request (wrong method for fulfill rule) -> must continueRequest
+    cdp.emit(
+        "Fetch.requestPaused",
+        json!({
+            "requestId": "p-pass",
+            "resourceType": "Fetch",
+            "request": { "url": "https://app.test/api/users", "method": "POST" }
+        }),
+        None,
+    );
+    settle().await;
+
+    let fulfilled = cdp.calls("Fetch.fulfillRequest");
+    assert_eq!(fulfilled.len(), 1, "{fulfilled:?}");
+    assert_eq!(fulfilled[0].0["requestId"], json!("p-fulfill"));
+    assert_eq!(fulfilled[0].0["responseCode"], json!(201));
+    assert_eq!(
+        fulfilled[0].0["body"],
+        json!(base64::engine::general_purpose::STANDARD.encode("{\"users\":[]}"))
+    );
+    let headers = fulfilled[0].0["responseHeaders"].as_array().unwrap();
+    assert!(headers.iter().any(|h| h["name"] == "X-Mock" && h["value"] == "yes"), "{headers:?}");
+    assert!(
+        headers.iter().any(|h| h["name"] == "Content-Type" && h["value"] == "application/json"),
+        "{headers:?}"
+    );
+
+    let failed = cdp.calls("Fetch.failRequest");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0["requestId"], json!("p-abort"));
+    assert_eq!(failed[0].0["errorReason"], json!("TimedOut"));
+
+    let continued = cdp.calls("Fetch.continueRequest");
+    assert_eq!(continued.len(), 1, "{continued:?}");
+    assert_eq!(continued[0].0["requestId"], json!("p-pass"));
+
+    // Verify mocks listing and hit counts
+    let (error, listed) = call(&ctx, network.as_ref(), json!({ "action": "mocks" })).await;
+    assert!(!error, "{listed}");
+    let mocks = listed["mocks"].as_array().unwrap();
+    assert_eq!(mocks.len(), 2, "{listed}");
+    assert_eq!(mocks[0]["hits"], json!(1));
+    assert_eq!(mocks[1]["hits"], json!(1));
+
+    // Remove by id -> Fetch stays enabled while one rule remains
+    let (error, unmocked) = call(&ctx, network.as_ref(), json!({ "action": "unmock", "id": fulfill_id })).await;
+    assert!(!error, "{unmocked}");
+    assert_eq!(unmocked["removed"], json!(1));
+    assert_eq!(unmocked["remaining"], json!(1));
+    assert!(cdp.calls("Fetch.disable").is_empty());
+
+    // Remove by urlPattern -> last rule gone -> Fetch.disable sent
+    let (error, unmocked) = call(
+        &ctx,
+        network.as_ref(),
+        json!({ "action": "unmock", "urlPattern": "analytics.example" }),
+    )
+    .await;
+    assert!(!error, "{unmocked}");
+    assert_eq!(unmocked["removed"], json!(1));
+    assert_eq!(unmocked["remaining"], json!(0));
+    assert_eq!(cdp.calls("Fetch.disable").len(), 1);
+
+    // Add two rules then clear-all via unmock with no id/urlPattern
+    assert!(!call(&ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "a.test", "abort": true })).await.0);
+    assert!(!call(&ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "b.test", "status": 204 })).await.0);
+    let (error, cleared) = call(&ctx, network.as_ref(), json!({ "action": "unmock" })).await;
+    assert!(!error, "{cleared}");
+    assert_eq!(cleared["removed"], json!(2));
+    assert_eq!(cleared["remaining"], json!(0));
+    assert_eq!(cdp.calls("Fetch.disable").len(), 2);
+}
+
+#[tokio::test]
+async fn network_mock_validation_and_read_only_refusal() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    let network = tool("network");
+
+    // Invalid status
+    let (error, msg) = call(&ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "/api", "status": 999 })).await;
+    assert!(error, "{msg}");
+
+    // Oversized body (> 1 MB)
+    let huge = "a".repeat(1_048_577);
+    let (error, msg) = call(&ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "/api", "body": huge })).await;
+    assert!(error && msg.as_str().unwrap_or("").contains("1 MB"), "{msg}");
+
+    // Combining abort with fulfill parameters
+    let (error, msg) = call(&ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "/api", "abort": true, "body": "x" })).await;
+    assert!(error && msg.as_str().unwrap_or("").contains("cannot be combined"), "{msg}");
+
+    // Invalid abort reason
+    let (error, msg) = call(&ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "/api", "abort": "bogus" })).await;
+    assert!(error && msg.as_str().unwrap_or("").contains("unknown abort reason"), "{msg}");
+
+    // Empty urlPattern
+    let (error, msg) = call(&ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "   " })).await;
+    assert!(error, "{msg}");
+
+    // No Fetch.enable should have been sent on validation errors
+    assert!(cdp.calls("Fetch.enable").is_empty());
+
+    // Read-only tab refuses mock and unmock, while allowing mocks listing
+    let ro_cdp = FakeCdp::new();
+    let ro_ctx = read_only_context(ro_cdp.clone());
+    let (error, msg) = call(&ro_ctx, network.as_ref(), json!({ "action": "mock", "urlPattern": "/api", "status": 200 })).await;
+    assert!(error && msg.as_str().unwrap_or("").contains("read-only"), "{msg}");
+    let (error, msg) = call(&ro_ctx, network.as_ref(), json!({ "action": "unmock" })).await;
+    assert!(error && msg.as_str().unwrap_or("").contains("read-only"), "{msg}");
+    assert!(ro_cdp.calls("Fetch.enable").is_empty());
+    let (error, listed) = call(&ro_ctx, network.as_ref(), json!({ "action": "mocks" })).await;
+    assert!(!error, "{listed}");
+    assert_eq!(listed["mocks"], json!([]));
 }

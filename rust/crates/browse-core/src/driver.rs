@@ -787,6 +787,246 @@ pub struct ScreencastFrame {
 }
 
 // ---------------------------------------------------------------------------
+// Per-tab network request mocking and URL blocking
+// ---------------------------------------------------------------------------
+
+/// Identifier for an active network mock rule on a tab.
+pub type NetworkMockId = String;
+
+/// Normalized failure reason for an aborted network request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkAbortReason {
+    Failed,
+    Aborted,
+    TimedOut,
+    AccessDenied,
+    ConnectionClosed,
+    ConnectionReset,
+    ConnectionRefused,
+    ConnectionAborted,
+    ConnectionFailed,
+    NameNotResolved,
+    InternetDisconnected,
+    BlockedByClient,
+}
+
+impl NetworkAbortReason {
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "failed",
+        "aborted",
+        "timedout",
+        "accessdenied",
+        "connectionclosed",
+        "connectionreset",
+        "connectionrefused",
+        "connectionaborted",
+        "connectionfailed",
+        "namenotresolved",
+        "internetdisconnected",
+        "blockedbyclient",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+            Self::TimedOut => "timedout",
+            Self::AccessDenied => "accessdenied",
+            Self::ConnectionClosed => "connectionclosed",
+            Self::ConnectionReset => "connectionreset",
+            Self::ConnectionRefused => "connectionrefused",
+            Self::ConnectionAborted => "connectionaborted",
+            Self::ConnectionFailed => "connectionfailed",
+            Self::NameNotResolved => "namenotresolved",
+            Self::InternetDisconnected => "internetdisconnected",
+            Self::BlockedByClient => "blockedbyclient",
+        }
+    }
+
+    /// PascalCase network error reason name (e.g. `"TimedOut"`, `"BlockedByClient"`).
+    pub fn as_reason_name(self) -> &'static str {
+        match self {
+            Self::Failed => "Failed",
+            Self::Aborted => "Aborted",
+            Self::TimedOut => "TimedOut",
+            Self::AccessDenied => "AccessDenied",
+            Self::ConnectionClosed => "ConnectionClosed",
+            Self::ConnectionReset => "ConnectionReset",
+            Self::ConnectionRefused => "ConnectionRefused",
+            Self::ConnectionAborted => "ConnectionAborted",
+            Self::ConnectionFailed => "ConnectionFailed",
+            Self::NameNotResolved => "NameNotResolved",
+            Self::InternetDisconnected => "InternetDisconnected",
+            Self::BlockedByClient => "BlockedByClient",
+        }
+    }
+}
+
+impl fmt::Display for NetworkAbortReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for NetworkAbortReason {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let normalized: String = value
+            .trim()
+            .chars()
+            .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "failed" => Ok(Self::Failed),
+            "aborted" => Ok(Self::Aborted),
+            "timedout" => Ok(Self::TimedOut),
+            "accessdenied" => Ok(Self::AccessDenied),
+            "connectionclosed" => Ok(Self::ConnectionClosed),
+            "connectionreset" => Ok(Self::ConnectionReset),
+            "connectionrefused" => Ok(Self::ConnectionRefused),
+            "connectionaborted" => Ok(Self::ConnectionAborted),
+            "connectionfailed" => Ok(Self::ConnectionFailed),
+            "namenotresolved" => Ok(Self::NameNotResolved),
+            "internetdisconnected" => Ok(Self::InternetDisconnected),
+            "blockedbyclient" => Ok(Self::BlockedByClient),
+            _ => Err(format!(
+                "unknown abort reason {value:?}; expected one of: {}",
+                Self::ALL_NAMES.join(", ")
+            )),
+        }
+    }
+}
+
+/// Action taken when a paused request matches a `NetworkMockRule`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkMockAction {
+    Fulfill {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    Abort {
+        reason: NetworkAbortReason,
+    },
+}
+
+/// Declarative per-tab request interception rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkMockRule {
+    pub id: NetworkMockId,
+    pub url_pattern: String,
+    pub method: Option<String>,
+    pub resource_types: Vec<String>,
+    pub action: NetworkMockAction,
+}
+
+impl NetworkMockRule {
+    /// Whether this rule matches an outgoing request's URL, HTTP method, and resource type.
+    pub fn matches(&self, url: &str, method: &str, resource_type: &str) -> bool {
+        if !url_pattern_matches(&self.url_pattern, url) {
+            return false;
+        }
+        if let Some(expected) = &self.method
+            && !expected.eq_ignore_ascii_case(method)
+        {
+            return false;
+        }
+        if !self.resource_types.is_empty()
+            && !self
+                .resource_types
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case(resource_type))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Serializable summary of this rule without dumping full body bytes.
+    pub fn info(&self, hits: u64) -> NetworkMockInfo {
+        let (action_kind, status, body_bytes, abort_reason) = match &self.action {
+            NetworkMockAction::Fulfill { status, body, .. } => {
+                ("fulfill".to_string(), Some(*status), Some(body.len()), None)
+            }
+            NetworkMockAction::Abort { reason } => ("abort".to_string(), None, None, Some(*reason)),
+        };
+        NetworkMockInfo {
+            id: self.id.clone(),
+            url_pattern: self.url_pattern.clone(),
+            method: self.method.clone(),
+            resource_types: self.resource_types.clone(),
+            action_kind,
+            status,
+            body_bytes,
+            abort_reason,
+            hits,
+        }
+    }
+}
+
+/// Serializable summary of an active network mock rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkMockInfo {
+    pub id: NetworkMockId,
+    pub url_pattern: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_types: Vec<String>,
+    pub action_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<NetworkAbortReason>,
+    pub hits: u64,
+}
+
+/// Matches `url` against `pattern`.
+///
+/// When `pattern` contains `*`, each `*` (or run of `*`) matches zero or more characters across the full URL and all
+/// other characters (including `?`) match literally. When `pattern` contains no `*`, it performs a substring match.
+pub fn url_pattern_matches(pattern: &str, url: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if !pattern.contains('*') {
+        return url.contains(pattern);
+    }
+    let pat = pattern.as_bytes();
+    let text = url.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
+            while pi < pat.len() && pat[pi] == b'*' {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+// ---------------------------------------------------------------------------
 // Core TabDriver & CaptureDriver traits
 // ---------------------------------------------------------------------------
 
@@ -860,6 +1100,18 @@ pub trait TabDriver: Send + Sync {
 
     async fn interrupt(&self, _frame: Option<&FrameId>) -> DriverResult<()> {
         Err(DriverError::Unsupported("interrupt"))
+    }
+
+    async fn add_network_mock(&self, _rule: NetworkMockRule) -> DriverResult<NetworkMockInfo> {
+        Err(DriverError::Unsupported("network mocking"))
+    }
+
+    async fn remove_network_mock(&self, _id: Option<&str>, _url_pattern: Option<&str>) -> DriverResult<usize> {
+        Err(DriverError::Unsupported("network mocking"))
+    }
+
+    async fn list_network_mocks(&self) -> DriverResult<Vec<NetworkMockInfo>> {
+        Err(DriverError::Unsupported("network mocking"))
     }
 
     fn capture(&self) -> &dyn CaptureDriver;
@@ -1049,7 +1301,81 @@ impl TabDriver for GuardedTabDriver {
         self.inner.interrupt(frame).await
     }
 
+    async fn add_network_mock(&self, rule: NetworkMockRule) -> DriverResult<NetworkMockInfo> {
+        self.check_write("network mock")?;
+        self.inner.add_network_mock(rule).await
+    }
+
+    async fn remove_network_mock(&self, id: Option<&str>, url_pattern: Option<&str>) -> DriverResult<usize> {
+        self.check_write("network mock")?;
+        self.inner.remove_network_mock(id, url_pattern).await
+    }
+
+    async fn list_network_mocks(&self) -> DriverResult<Vec<NetworkMockInfo>> {
+        self.inner.list_network_mocks().await
+    }
+
     fn capture(&self) -> &dyn CaptureDriver {
         self.inner.capture()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_pattern_matching_globs_and_substrings() {
+        // Substring match when no '*' is present
+        assert!(url_pattern_matches("/api/users", "https://example.com/api/users?page=2"));
+        assert!(url_pattern_matches("example.com", "https://example.com/path"));
+        assert!(!url_pattern_matches("/api/orders", "https://example.com/api/users"));
+        assert!(!url_pattern_matches("", "https://example.com/"));
+
+        // Wildcard '*' and '**' full-string glob matching
+        assert!(url_pattern_matches("*", "https://example.com/anything"));
+        assert!(url_pattern_matches("*", ""));
+        assert!(url_pattern_matches("https://example.com/api/*", "https://example.com/api/v1/items?a=1"));
+        assert!(!url_pattern_matches("https://example.com/api/*", "https://other.com/api/v1"));
+        assert!(url_pattern_matches("**/api/users", "https://example.com/v1/api/users"));
+        assert!(!url_pattern_matches("**/api/users", "https://example.com/v1/api/users/42"));
+        assert!(url_pattern_matches("*/api/*/profile*", "https://a.test/api/v2/profile?tab=1"));
+        assert!(url_pattern_matches("https://a.test/*.js", "https://a.test/app.bundle.js"));
+        assert!(!url_pattern_matches("https://a.test/*.js", "https://a.test/app.js.map"));
+
+        // Query strings and regex metacharacters are matched literally
+        assert!(url_pattern_matches("https://a.test/search?q=foo*", "https://a.test/search?q=foobar"));
+        assert!(!url_pattern_matches("https://a.test/search?q=foo*", "https://a.test/searchXq=foobar"));
+        assert!(url_pattern_matches("https://a.test/v1.0/items[0]*", "https://a.test/v1.0/items[0]/edit"));
+        assert!(!url_pattern_matches("https://a.test/v1.0/*", "https://a.test/v1X0/x"));
+    }
+
+    #[test]
+    fn mock_rule_matching_filters_method_and_resource_type() {
+        let rule = NetworkMockRule {
+            id: "mock-1".into(),
+            url_pattern: "*/api/items*".into(),
+            method: Some("POST".into()),
+            resource_types: vec!["Fetch".into(), "XHR".into()],
+            action: NetworkMockAction::Abort { reason: NetworkAbortReason::TimedOut },
+        };
+        assert!(rule.matches("https://a.test/api/items", "POST", "Fetch"));
+        assert!(rule.matches("https://a.test/api/items?dry=1", "post", "xhr"));
+        assert!(!rule.matches("https://a.test/api/items", "GET", "Fetch"));
+        assert!(!rule.matches("https://a.test/api/items", "POST", "Document"));
+        assert!(!rule.matches("https://a.test/other", "POST", "Fetch"));
+    }
+
+    #[test]
+    fn abort_reason_parsing_and_formatting() {
+        for name in NetworkAbortReason::ALL_NAMES {
+            let parsed: NetworkAbortReason = name.parse().unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(parsed.as_str(), *name);
+        }
+        assert_eq!("TimedOut".parse::<NetworkAbortReason>().unwrap(), NetworkAbortReason::TimedOut);
+        assert_eq!("timed_out".parse::<NetworkAbortReason>().unwrap(), NetworkAbortReason::TimedOut);
+        assert_eq!("blocked-by-client".parse::<NetworkAbortReason>().unwrap(), NetworkAbortReason::BlockedByClient);
+        assert_eq!(NetworkAbortReason::BlockedByClient.as_reason_name(), "BlockedByClient");
+        assert!("nonsense".parse::<NetworkAbortReason>().is_err());
     }
 }

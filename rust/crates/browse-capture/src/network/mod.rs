@@ -1,6 +1,7 @@
 //! Protocol-agnostic network capture over `CaptureDriver::network()`: filtering, redaction, body budgets, and
 //! HAR-style exchange assembly.
 
+mod mock;
 mod model;
 
 pub use model::{CapturedEntry, finish};
@@ -587,9 +588,12 @@ impl Tool for NetworkTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "network".into(),
-            description: "Capture a tab's network traffic. One capture per tab. \
+            description: "Capture or mock a tab's network traffic. One capture per tab. \
                 start begins capturing (filters optional); status returns counters only; stop ends it and returns every \
-                exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. JSON, form \
+                exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. \
+                mock intercepts matching requests on the tab (fulfill with status/headers/contentType/body or abort with a network error); \
+                unmock removes by id, urlPattern, or all if omitted; mocks lists active rules and hit counts. \
+                JSON, form \
                 and multipart bodies are returned as text (≤1 MB each, 25 MB per capture); other bodies (HTML, \
                 scripts, CSS, images, ...) are never fetched and only described {mimeType, size, omitted}, since they \
                 can't be checked for credentials. If the tab closes the capture ends and the next stop still returns \
@@ -602,25 +606,45 @@ impl Tool for NetworkTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "status", "stop", "cancel"] },
+                    "action": { "type": "string", "enum": ["start", "status", "stop", "cancel", "mock", "unmock", "mocks"] },
                     "tab": tab_schema(),
                     "urlFilter": { "type": "string", "description": "start: capture only URLs containing this text." },
-                    "resourceTypes": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these resource types, e.g. [\"XHR\", \"Fetch\", \"Document\"]." },
+                    "resourceTypes": { "type": "array", "items": { "type": "string" }, "description": "start/mock: match only these resource types, e.g. [\"XHR\", \"Fetch\", \"Document\"]." },
                     "methods": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these HTTP methods, e.g. [\"POST\"]." },
                     "bodies": { "type": "boolean", "description": "start: capture request and response bodies (default true)." },
-                    "maxDurationMs": { "type": "integer", "minimum": 1000, "maximum": 86_400_000, "description": "start: end and discard the capture after this long (default 1800000)." }
+                    "maxDurationMs": { "type": "integer", "minimum": 1000, "maximum": 86_400_000, "description": "start: end and discard the capture after this long (default 1800000)." },
+                    "urlPattern": { "type": "string", "description": "mock/unmock: URL glob (* wildcards) or substring pattern." },
+                    "method": { "type": "string", "description": "mock: match only this HTTP method, e.g. \"POST\"." },
+                    "status": { "type": "integer", "minimum": 100, "maximum": 599, "description": "mock: HTTP response status code (default 200)." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "mock: response headers as name-to-value strings." },
+                    "contentType": { "type": "string", "description": "mock: sets Content-Type header unless already in headers." },
+                    "body": { "type": "string", "description": "mock: response body text (≤1 MB)." },
+                    "abort": { "type": ["boolean", "string"], "description": "mock: abort matching requests (true for \"failed\", or an error reason like \"timedout\", \"blockedbyclient\", \"connectionrefused\")." },
+                    "id": { "type": "string", "description": "unmock: remove the mock rule with this id." }
                 },
                 "required": ["tab", "action"],
                 "additionalProperties": false
             }),
-            output_schema: Some(browse_core::output_schema(serde_json::json!({ "tab": { "type": "integer" }, "active": { "type": "boolean" }, "entryCount": { "type": "integer" }, "responseCount": { "type": "integer" }, "failureCount": { "type": "integer" }, "exchanges": { "type": "array", "description": "The captured requests and responses, on stop" }, "cancelled": { "type": "boolean" } }), &[])),
+            output_schema: Some(browse_core::output_schema(serde_json::json!({
+                "tab": { "type": "integer" },
+                "active": { "type": "boolean" },
+                "entryCount": { "type": "integer" },
+                "responseCount": { "type": "integer" },
+                "failureCount": { "type": "integer" },
+                "exchanges": { "type": "array", "description": "The captured requests and responses, on stop" },
+                "cancelled": { "type": "boolean" },
+                "id": { "type": "string", "description": "Mock rule id, on mock" },
+                "mocks": { "type": "array", "description": "Active mock rules and hit counts, on mocks" },
+                "removed": { "type": "integer", "description": "Number of mock rules removed, on unmock" },
+                "remaining": { "type": "integer", "description": "Number of active mock rules remaining, on unmock" }
+            }), &[])),
         }
     }
 
     async fn call(&self, ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
         respond(
             async {
-                match arg_action(&args, &["start", "status", "stop", "cancel"])? {
+                match arg_action(&args, &["start", "status", "stop", "cancel", "mock", "unmock", "mocks"])? {
                     "start" => start(&ctx, &args).await,
                     "stop" => stop(&ctx, &args).await,
                     "status" => {
@@ -628,6 +652,9 @@ impl Tool for NetworkTool {
                         let network = capture.network.lock().await;
                         json_output(&status_of(&network))
                     }
+                    "mock" => mock::mock(&ctx, &args).await,
+                    "unmock" => mock::unmock(&ctx, &args).await,
+                    "mocks" => mock::mocks(&ctx, &args).await,
                     _ => {
                         let capture = state::get(&ctx, target_tab(&args)?).await?;
                         let mut network = capture.network.lock().await;

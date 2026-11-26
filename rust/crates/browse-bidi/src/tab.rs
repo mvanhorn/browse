@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use browse_core::{
     Arg, CallOptions, CaptureDriver, CloseReason, Dialog, DialogKind, DocumentId, DragOutcome, DriverError,
-    DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, ImageFormat, KeyEvent, LoadState, Modifiers,
-    NavigationError, NavigationErrorKind, NavigationId, PageEvent, PointerEvent, PointerStep, Realm, Receiver,
-    RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId, Viewport, World,
+    DriverResult, Emulation, Eval, FileChooser, FileChooserArm, Frame, FrameId, Image, ImageFormat, KeyEvent,
+    LoadState, Modifiers, NavigationError, NavigationErrorKind, NavigationId, NetworkMockInfo, NetworkMockRule,
+    PageEvent, PointerEvent, PointerStep, Realm, Receiver, RemoteRef, Screenshot, ScreenshotArea, TabDriver, TargetId,
+    Viewport, World,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -189,6 +190,7 @@ pub(crate) struct Shared {
     changed: watch::Sender<u64>,
     pub input: Mutex<crate::input::InputState>,
     pub network: tokio::sync::Mutex<crate::capture::NetworkSubscriptions>,
+    pub mocks: crate::capture::NetworkMockState,
     subscription: Mutex<Option<String>>,
 }
 
@@ -325,7 +327,7 @@ impl Shared {
         out
     }
 
-    fn close(&self, reason: CloseReason) {
+    fn close(self: &Arc<Self>, reason: CloseReason) {
         {
             let mut state = self.state.lock().unwrap();
             if state.closed.is_some() {
@@ -333,6 +335,7 @@ impl Shared {
             }
             state.closed = Some(reason.clone());
         }
+        crate::capture::cleanup_mocks_sync(self);
         self.emit(PageEvent::Closed(reason));
         self.bump();
     }
@@ -750,6 +753,7 @@ impl BiDiTabDriver {
             changed,
             input: Mutex::new(crate::input::InputState::default()),
             network: tokio::sync::Mutex::new(crate::capture::NetworkSubscriptions::default()),
+            mocks: crate::capture::NetworkMockState::default(),
             subscription: Mutex::new(subscription),
         });
         let initial: Vec<(FrameId, DocumentId)> =
@@ -825,6 +829,7 @@ impl Drop for BiDiTabDriver {
         for task in &self.tasks {
             task.abort();
         }
+        crate::capture::cleanup_mocks_sync(&self.shared);
         let subscription = self.shared.subscription.lock().unwrap().take();
         if let Some(id) = subscription
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -1324,6 +1329,18 @@ impl TabDriver for BiDiTabDriver {
             }
             Emulation::Touch(_) => Err(DriverError::Unsupported("touch emulation")),
         }
+    }
+
+    async fn add_network_mock(&self, rule: NetworkMockRule) -> DriverResult<NetworkMockInfo> {
+        crate::capture::add_network_mock(&self.shared, rule).await
+    }
+
+    async fn remove_network_mock(&self, id: Option<&str>, url_pattern: Option<&str>) -> DriverResult<usize> {
+        crate::capture::remove_network_mock(&self.shared, id, url_pattern).await
+    }
+
+    async fn list_network_mocks(&self) -> DriverResult<Vec<NetworkMockInfo>> {
+        Ok(crate::capture::list_network_mocks(&self.shared))
     }
 
     fn capture(&self) -> &dyn CaptureDriver {

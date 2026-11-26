@@ -592,8 +592,32 @@
     }
     async pause() { warn("page.pause() does nothing in execute; use handoff() to let the user act") }
     pdf() { unsupported("page.pdf()", "take page.screenshot({ fullPage: true }) instead") }
-    route() { unsupported("page.route()", "requests can't be intercepted; use network.start() to observe them") }
-    unroute() { return Promise.resolve() }
+    route(urlPattern, responseOrAbort) {
+      if (typeof responseOrAbort === "function") {
+        unsupported("page.route(pattern, fn)", "pass a declarative rule object { status, headers, contentType, body } or { abort: 'failed' } instead")
+      }
+      if (!responseOrAbort || typeof responseOrAbort !== "object" || Array.isArray(responseOrAbort)) {
+        throw makeError("page.route(urlPattern, rule) requires a declarative rule object { status, headers, contentType, body } or { abort: 'failed' }")
+      }
+      const { status, headers, contentType, body, method, resourceTypes, abort } = responseOrAbort
+      return tool("network", this._args({
+        action: "mock",
+        urlPattern: String(urlPattern),
+        status,
+        headers,
+        contentType,
+        body,
+        method,
+        resourceTypes,
+        abort,
+      }))
+    }
+    unroute(urlPattern) {
+      return tool("network", this._args({
+        action: "unmock",
+        ...(urlPattern !== undefined && urlPattern !== null ? { urlPattern: String(urlPattern) } : {}),
+      }))
+    }
     setExtraHTTPHeaders() { unsupported("page.setExtraHTTPHeaders()", "headers can't be changed") }
     addInitScript() { unsupported("page.addInitScript()", "pages could see it; run page.evaluate() after navigating instead") }
     exposeFunction() { unsupported("page.exposeFunction()", "pages could see it; read page state with page.evaluate() instead") }
@@ -656,7 +680,7 @@
     grantPermissions() { unsupported("context.grantPermissions()", "permissions can't be granted; ask the user with handoff()") },
     setGeolocation(geolocation) { return tool("emulate", defaultPage._args({ geolocation })) },
     setOffline(offline) { return tool("emulate", defaultPage._args({ offline: !!offline })) },
-    route() { unsupported("context.route()", "requests can't be intercepted; use network.start() to observe them") },
+    route() { unsupported("context.route()", "use page.route(urlPattern, rule) to mock or abort requests on one tab") },
     on(event) { unsupported(`context.on(${JSON.stringify(event)})`, "events aren't available; list tabs with context.pages()") },
     waitForEvent(event) {
       if (event === "filechooser") unsupported(`context.waitForEvent(${JSON.stringify(event)})`, `call setInputFiles on the button that opens the chooser instead (page.locator("#attach").setInputFiles(path) or browse.upload({ selector, files }))`)
@@ -726,6 +750,9 @@
     status: (page) => toolSync("network", { ...target(page), action: "status" }),
     stop: (page) => tool("network", { ...target(page), action: "stop" }),
     cancel: (page) => tool("network", { ...target(page), action: "cancel" }),
+    mock: (options) => tool("network", pageArgs({ ...(options || {}), action: "mock" })),
+    unmock: (options) => tool("network", pageArgs({ ...(options || {}), action: "unmock" })),
+    mocks: (page) => tool("network", { ...target(page), action: "mocks" }),
   }
   const pageConsole = {
     start: (page) => tool("console", { ...target(page), action: "start" }),

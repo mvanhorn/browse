@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent};
-use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState, ToolContext};
+use browse_core::{
+    Browser, GuardedTabDriver, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabPolicy, TabState, ToolContext,
+};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -99,6 +101,19 @@ fn tab() -> TabInfo {
 pub(crate) fn context(cdp: Arc<FakeCdp>, roots: Vec<std::path::PathBuf>) -> ToolContext {
     let driver: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp);
     ToolContext { browser: Arc::new(FakeBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: roots }
+}
+
+pub(crate) fn read_only_context(cdp: Arc<FakeCdp>) -> ToolContext {
+    struct ReadOnlyPolicy;
+    #[async_trait]
+    impl TabPolicy for ReadOnlyPolicy {
+        fn is_read_only(&self) -> bool {
+            true
+        }
+    }
+    let raw: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp);
+    let driver: Arc<dyn TabDriver> = GuardedTabDriver::new(raw, Arc::new(ReadOnlyPolicy));
+    ToolContext { browser: Arc::new(FakeBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: vec![] }
 }
 
 /// Calls a tool in the fake's one tab (`tab` 1 unless the arguments name one; `"tab": null` leaves it out).
